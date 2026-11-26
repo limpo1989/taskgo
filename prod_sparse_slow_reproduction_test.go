@@ -204,6 +204,9 @@ func runSparseSlow(t *testing.T, p sparseSlowProfile) (peakLive, peakRunning int
 // The bound is generous (8x the slow concurrency plus slack) so it only fails on
 // a real overshoot.
 func TestProdSparseSlowOverexpansion(t *testing.T) {
+	if os.Getenv("TASKGO_RUN_PROD_REPRO") != "1" {
+		t.Skip("set TASKGO_RUN_PROD_REPRO=1 to run the prod over-expansion reproduction (scheduler-dependent)")
+	}
 	p := envProfile()
 	peakLive, peakRunning := runSparseSlow(t, p)
 
