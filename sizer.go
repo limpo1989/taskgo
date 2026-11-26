@@ -48,9 +48,12 @@ const (
 	settleMax = int64(50 * monitorTick)
 	// A window closes once every worker has started a task on average, with
 	// at least minWindowStarts starts over at least minWindowNanos, or after
-	// maxWindowNanos, so that long tasks are still sized.
+	// maxWindowNanos, so that long tasks are still sized. The minimum window is
+	// long enough to average a synchronized arrival burst into its sustained
+	// rate: a shorter window reads the burst's instantaneous rate, and the
+	// demand term then sizes the pool to the whole backlog instead of the load.
 	minWindowStarts = 32
-	minWindowNanos  = int64(2 * monitorTick)
+	minWindowNanos  = int64(20 * monitorTick)
 	maxWindowNanos  = int64(100 * monitorTick)
 	// A growth that did not pay is withdrawn, and the size it reached is not
 	// tried again for holdMin, doubling with every further failure up to

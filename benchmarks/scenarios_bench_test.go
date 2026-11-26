@@ -18,6 +18,7 @@ package benchmarks
 
 import (
 	"runtime"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -63,6 +64,8 @@ var scenarios = []struct {
 	{"LoopBlocking", func(b *testing.B, p pool) { scenarioLoops(b, p, func() { time.Sleep(time.Millisecond) }) }},
 	{"LoopMixed", scenarioLoopMixed},
 	{"Bursts", scenarioBursts},
+	{"ProdSparseSlow", scenarioProdSparseSlow},
+	{"SlowFanout", scenarioSlowFanout},
 }
 
 // BenchmarkScenarios runs every load against every engine, as
@@ -77,11 +80,13 @@ func BenchmarkScenarios(b *testing.B) {
 					p := eng.make(scenarioCeiling())
 					defer p.stop()
 					runtime.GC()
+					peak := samplePeakGoroutines(runtime.NumGoroutine())
 					start := cpuTime()
 					b.ResetTimer()
 					sc.run(b, p)
 					b.StopTimer()
 					b.ReportMetric(float64(cpuTime()-start)/float64(b.N), "cpu-ns/op")
+					b.ReportMetric(float64(peak.stop()), "peak-goroutines")
 				})
 			}
 		})
@@ -172,4 +177,179 @@ func scenarioBursts(b *testing.B, p pool) {
 		time.Sleep(gap)
 		b.StartTimer()
 	}
+}
+
+// scenarioProdSparseSlow is the production bizapp profile behind the goroutine
+// spike: periodic bursts of sub-millisecond fast tasks (a resource-tick sweep)
+// plus a sparse trickle of long blocking slow tasks (club UpdateClub runs serial
+// WordFilter checks, ~5s in prod, scaled down here). The legitimate slow-task
+// concurrency is tiny, so the peak-goroutines metric exposes whether the pool
+// sizes to the load or over-expands to the transient backlog. Fast tasks make up
+// b.N; slow tasks arrive on a wall-clock ticker while the bursts run. Watch
+// peak-goroutines, not ns/op, when tuning the sizer for this load.
+func scenarioProdSparseSlow(b *testing.B, p pool) {
+	const (
+		burstSize = 2000
+		period    = 25 * time.Millisecond
+		fastCost  = 100 * time.Microsecond
+		slowEvery = 50 * time.Millisecond
+		slowHold  = 300 * time.Millisecond
+		slowPer   = 2
+	)
+	var fastDone sync.WaitGroup
+	fastDone.Add(b.N)
+	fast := func() { scenarioBusy(fastCost); fastDone.Done() }
+
+	releaseSlow := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseSlow) }) }
+	defer release()
+	var slowDone sync.WaitGroup
+	slowStop := make(chan struct{})
+	slowTickerDone := make(chan struct{})
+	go func() {
+		defer close(slowTickerDone)
+		tk := time.NewTicker(slowEvery)
+		defer tk.Stop()
+		for {
+			select {
+			case <-slowStop:
+				return
+			case <-tk.C:
+				for i := 0; i < slowPer; i++ {
+					slowDone.Add(1)
+					p.submit(func() {
+						defer slowDone.Done()
+						select {
+						case <-releaseSlow:
+						case <-time.After(slowHold):
+						}
+					})
+				}
+			}
+		}
+	}()
+
+	ticker := time.NewTicker(period)
+	defer ticker.Stop()
+	for submitted := 0; submitted < b.N; {
+		n := burstSize
+		if submitted+n > b.N {
+			n = b.N - submitted
+		}
+		for i := 0; i < n; i++ {
+			p.submit(fast)
+		}
+		submitted += n
+		if submitted < b.N {
+			<-ticker.C
+		}
+	}
+	fastDone.Wait()
+	close(slowStop)
+	<-slowTickerDone // no further slowDone.Add before Wait
+	release()
+	slowDone.Wait()
+}
+
+// scenarioSlowFanout is the converse of ProdSparseSlow: tasks that genuinely
+// block must make the pool fan out promptly, or the fast tasks queued behind
+// them starve. It occupies every base worker with a blocking task, then submits
+// b.N fast tasks and reports the p99 submit-to-start wait (fast-start-p99-ns):
+// a pool that expands promptly keeps it low; one that brakes growth too hard
+// lets fast tasks wait behind the blocked workers. peak-goroutines shows the
+// pool did grow to cover the blocked workers. Together with ProdSparseSlow
+// (must NOT over-expand) this brackets the sizer's discrimination: expand for
+// real blocking, not for a transient fast backlog.
+func scenarioSlowFanout(b *testing.B, p pool) {
+	slow := runtime.GOMAXPROCS(0) // occupy every base worker
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	doRelease := func() { releaseOnce.Do(func() { close(release) }) }
+	defer doRelease()
+	started := make(chan struct{}, slow)
+	for i := 0; i < slow; i++ {
+		p.submit(func() { started <- struct{}{}; <-release })
+	}
+	for i := 0; i < slow; i++ {
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			b.Fatal("slow task did not start")
+		}
+	}
+
+	// Sample the first sampleCap fast tasks: they cover the fan-out transient,
+	// and bounding the slice keeps memory flat however large b.N grows.
+	const sampleCap = 100000
+	latencies := make([]time.Duration, min(b.N, sampleCap))
+	var done sync.WaitGroup
+	done.Add(b.N)
+	releaseTimer := time.AfterFunc(50*time.Millisecond, doRelease)
+	defer releaseTimer.Stop()
+	for i := 0; i < b.N; i++ {
+		submitted := time.Now()
+		idx := i
+		p.submit(func() {
+			if idx < sampleCap {
+				latencies[idx] = time.Since(submitted)
+			}
+			done.Done()
+		})
+	}
+	done.Wait()
+	sort.Slice(latencies, func(i, j int) bool { return latencies[i] < latencies[j] })
+	p99 := latencies[len(latencies)*99/100]
+	b.ReportMetric(float64(p99.Nanoseconds()), "fast-start-p99-ns")
+}
+
+// scenarioBusy burns wall time for d without yielding the P: the busy-wait shape
+// of a short CPU-bound task. time.Sleep would park the worker instead, changing
+// the scheduling dynamics this scenario measures.
+func scenarioBusy(d time.Duration) {
+	deadline := time.Now().Add(d)
+	for time.Now().Before(deadline) {
+	}
+}
+
+// peakGoroutines samples the process-wide goroutine gauge (what Prometheus
+// scrapes) above a baseline and records the peak until stop. It lets every
+// scenario report the goroutine footprint of its load, not just throughput.
+type peakGoroutines struct {
+	peak   int64
+	stopCh chan struct{}
+	done   chan struct{}
+}
+
+func samplePeakGoroutines(baseline int) *peakGoroutines {
+	pg := &peakGoroutines{stopCh: make(chan struct{}), done: make(chan struct{})}
+	go func() {
+		defer close(pg.done)
+		tk := time.NewTicker(time.Millisecond)
+		defer tk.Stop()
+		for {
+			select {
+			case <-pg.stopCh:
+				return
+			case <-tk.C:
+				n := int64(runtime.NumGoroutine() - baseline)
+				if n < 0 {
+					n = 0
+				}
+				for {
+					old := atomic.LoadInt64(&pg.peak)
+					if n <= old || atomic.CompareAndSwapInt64(&pg.peak, old, n) {
+						break
+					}
+				}
+			}
+		}
+	}()
+	return pg
+}
+
+func (pg *peakGoroutines) stop() int64 {
+	close(pg.stopCh)
+	<-pg.done
+	return atomic.LoadInt64(&pg.peak)
 }
