@@ -253,10 +253,22 @@ func TestJanitorReclaimsExpired(t *testing.T) {
 	// Run both tasks on their own worker even when GOMAXPROCS is 1.
 	q.setBaseForTest(2)
 
+	// Occupy both workers at once so two independent workers are spawned
+	// instead of one worker draining both tasks sequentially.
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Add(2)
-	q.Push(func() { wg.Done() })
-	q.Push(func() { wg.Done() })
+	for i := 0; i < 2; i++ {
+		q.Push(func() {
+			started <- struct{}{}
+			<-release
+			wg.Done()
+		})
+	}
+	<-started
+	<-started
+	close(release)
 	wg.Wait()
 	waitFor(t, time.Second, func() bool { return q.idleLen() == 2 })
 
