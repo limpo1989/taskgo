@@ -130,10 +130,11 @@ type sizer struct {
 	xLast float64 // the last window's tasks started per nanosecond
 	xRef  float64 // the most tasks per nanosecond a window saw since the last resize
 
-	probe  int
-	fromN  int64   // the target before the resize under test
-	fromX  float64 // the throughput it achieved
-	proven bool    // the last growth paid at least provenGain
+	probe     int
+	fromN     int64   // the target before the resize under test
+	fromX     float64 // the throughput it achieved
+	fromStall bool    // the probe under test was triggered by a stall
+	proven    bool    // the last growth paid at least provenGain
 
 	holdCap   int64 // growth to holdCap or past waits until holdUntil
 	holdUntil int64
@@ -171,12 +172,23 @@ func (s *sizer) step(now int64, started, enqueued uint64, running, backlog, targ
 	}
 
 	if backlog == 0 {
-		// Nothing waits, so no window can judge a resize: keep the size, and
-		// take an experiment left open as unproven, so the next burst does
-		// not grow by a factor an unfinished growth never earned.
+		// Nothing waits, so no full window can judge a resize: take an
+		// experiment left open as unproven, and roll back an unjudged
+		// demand-driven growth to fromN unless the ticks observed before the
+		// queue emptied already beat fromX by minRise. That prevents periodic
+		// CPU-bound bursts from ratcheting target without bound while keeping
+		// a growth (or stall rescue) that actually raised throughput.
 		s.stalled = 0
+		if (s.probe == probeUp || s.probe == probeConfirm) && !s.fromStall && s.fromN < target && s.fromX > 0 {
+			obsDT := s.winDT + dt
+			obsStarts := s.winStarts + progress
+			if obsDT <= 0 || float64(obsStarts)/float64(obsDT) < s.fromX*(1+minRise) {
+				target = s.fromN
+			}
+		}
 		if s.probe != probeNone {
 			s.probe = probeNone
+			s.fromStall = false
 			s.proven = false
 		}
 		s.resetWindow()
@@ -190,7 +202,7 @@ func (s *sizer) step(now int64, started, enqueued uint64, running, backlog, targ
 	}
 	s.idle = 0
 
-	if progress == 0 && running > 0 {
+	if progress == 0 && running > 0 && running*4 >= target*3 {
 		if s.stalled++; s.stalled >= stallTicks && s.stallLongEnough(dt, running) {
 			s.stalled = 0
 			grow := backlog
@@ -198,7 +210,7 @@ func (s *sizer) step(now int64, started, enqueued uint64, running, backlog, targ
 				grow = target
 			}
 			if next := s.clamp(target + grow); next > target {
-				s.probe, s.fromN, s.fromX = probeUp, target, s.xLast
+				s.probe, s.fromN, s.fromX, s.fromStall = probeUp, target, s.xLast, true
 				s.resize(now, next)
 				return next
 			}
@@ -211,8 +223,8 @@ func (s *sizer) step(now int64, started, enqueued uint64, running, backlog, targ
 		return target
 	}
 	n := running
-	if n < target {
-		n = target
+	if n <= 0 && progress > 0 {
+		n = 1
 	}
 	s.winDT += dt
 	s.winWork += float64(n) * float64(dt)
@@ -275,7 +287,12 @@ func (s *sizer) step(now int64, started, enqueued uint64, running, backlog, targ
 			return next
 		}
 	}
-	if target < s.limit && want > float64(target) {
+	// Only grow target when existing worker slots are actually saturated:
+	// either running right now or the window's average running count is at
+	// least 3/4 of target. Growing an underutilized target cannot improve
+	// throughput and only spawns idle churn on a failed probe.
+	saturated := running*4 >= target*3 || s.winWork*4 >= float64(target)*float64(s.winDT)*3
+	if target < s.limit && saturated && want > float64(target) {
 		ceiling := s.limit
 		if now < s.holdUntil {
 			// Short of the size that did not pay.
@@ -293,9 +310,8 @@ func (s *sizer) step(now int64, started, enqueued uint64, running, backlog, targ
 			next = ceiling
 		}
 		if next = s.clamp(next); float64(next) >= minStep*float64(target) {
-			s.probe, s.fromN, s.fromX = probeUp, target, x
+			s.probe, s.fromN, s.fromX, s.fromStall = probeUp, target, x, false
 			s.resize(now, next)
-			s.shrinkAt = now + s.shrinkDur
 			return next
 		}
 	}
@@ -309,12 +325,14 @@ func (s *sizer) step(now int64, started, enqueued uint64, running, backlog, targ
 func (s *sizer) judge(now int64, x float64, target int64) (int64, bool) {
 	probe := s.probe
 	s.probe = probeNone
+	s.fromStall = false
 	switch probe {
 	case probeUp, probeConfirm:
 		added := float64(target)/float64(s.fromN) - 1
 		if s.fromX <= 0 || added <= 0 {
 			// A stall's growth: nothing ran before it to compare with.
 			s.proven = true
+			s.shrinkAt = now + s.shrinkDur
 			return target, false
 		}
 		rise := x/s.fromX - 1
@@ -337,6 +355,7 @@ func (s *sizer) judge(now int64, x float64, target int64) (int64, bool) {
 		}
 		s.proven = gain >= provenGain
 		s.holdDur = 0
+		s.shrinkAt = now + s.shrinkDur
 	case probeDown:
 		if x < s.fromX*shrinkKeep {
 			// The workers were busy: put them back, and test them again
