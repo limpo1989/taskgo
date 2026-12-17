@@ -234,18 +234,18 @@ func TestLongTailMitigations(t *testing.T) {
 	}
 }
 
-// TestHeavyTailCap reproduces the situation suspected in production: after
-// switching from lxzan (a hard-capped pool, configured with a small cap) to
-// taskgo with WithConcurrency(10000), the whole-process goroutine count grew
-// peaks. With many slow/very-slow tasks the working set is large, and a 10000
-// cap lets the live worker count climb toward it; a small cap (as lxzan was
-// likely configured) holds the count flat instead.
+// TestHeavyTailCap reproduces the situation suspected in production: raising
+// the worker concurrency cap from a small hard cap (256/512) to
+// WithConcurrency(10000) lets the whole-process goroutine count grow peaks.
+// With many slow/very-slow tasks the working set is large, and a 10000 cap
+// lets the live worker count climb toward it; a small cap holds the count flat
+// instead at the cost of queueing fast tasks behind slow ones.
 //
 // Distribution here is deliberately heavy: 70% fast (1-10ms), 20% slow
 // (100-500ms), 10% very slow (1-2s). Mean cost ~= 0.7*5.5 + 0.2*300 + 0.1*1500
 // ~= 214ms, so by Little's law a paced 4k/s feed needs ~850 workers in steady
-// state — far above lxzan's small cap, which is exactly why the peak appears
-// only after the cap was raised.
+// state — far above a small cap, which is exactly why the peak appears only
+// after the cap is raised.
 func TestHeavyTailCap(t *testing.T) {
 	requireRuntimeExperiment(t)
 	const sampleEvery = 10 * time.Millisecond
@@ -258,9 +258,9 @@ func TestHeavyTailCap(t *testing.T) {
 	scenarios := []scenario{
 		{"taskgo c=10000 idle=1s ", []Option{WithConcurrency(10000), WithMaxIdle(time.Second)}},
 		{"taskgo c=10000 idle=15s", []Option{WithConcurrency(10000), WithMaxIdle(15 * time.Second)}},
-		{"taskgo c=10000 idle=0  ", []Option{WithConcurrency(10000)}}, // park off: ~ lxzan's "exit when drained"
-		{"lxzan-like c=512 idle=1s", []Option{WithConcurrency(512), WithMaxIdle(time.Second)}},
-		{"lxzan-like c=256 idle=1s", []Option{WithConcurrency(256), WithMaxIdle(time.Second)}},
+		{"taskgo c=10000 idle=0  ", []Option{WithConcurrency(10000)}}, // park off: workers exit when drained
+		{"capped c=512 idle=1s   ", []Option{WithConcurrency(512), WithMaxIdle(time.Second)}},
+		{"capped c=256 idle=1s   ", []Option{WithConcurrency(256), WithMaxIdle(time.Second)}},
 	}
 
 	t.Log("=== Heavy-tail workload: does a high cap inflate the goroutine peak? ===")
@@ -276,16 +276,15 @@ func TestHeavyTailCap(t *testing.T) {
 
 	high := results["taskgo c=10000 idle=1s "]
 	noPark := results["taskgo c=10000 idle=0  "]
-	cap512 := results["lxzan-like c=512 idle=1s"]
-	cap256 := results["lxzan-like c=256 idle=1s"]
+	cap512 := results["capped c=512 idle=1s   "]
+	cap256 := results["capped c=256 idle=1s   "]
 
 	// Key finding (verified by data, correcting an earlier hypothesis): the live
-	// PEAK is set by the working set (running workers), which both lxzan and
-	// taskgo grow the same way (spawn while curConcurrency < max). Parking does
-	// NOT raise the peak — turning it off (idle=0) leaves the peak essentially
-	// unchanged. What parking changes is low-side smoothness: idle workers held
-	// across lulls keep the count from collapsing, so park-off actually has a
-	// LARGER stddev (jagged), not a smaller one. Record the observed direction.
+	// PEAK is set by the working set (running workers) rather than parking.
+	// Turning parking off (idle=0) leaves the peak essentially unchanged. What
+	// parking changes is low-side smoothness: idle workers held across lulls
+	// keep the count from collapsing, so park-off actually has a LARGER stddev
+	// (jagged), not a smaller one. Record the observed direction.
 	if noPark.saw.max < high.saw.max*8/10 {
 		t.Logf("observation differs from expected direction: park-off cut the peak materially (idle1s=%d idle0=%d); "+
 			"peak is set by the working set, not by parking",

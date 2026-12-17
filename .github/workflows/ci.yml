@@ -67,9 +67,9 @@ jobs:
           go-version: "1.26"
           check-latest: true
 
-      # The benchmarks live in their own module (with the lxzan dependency) so it
-      # never enters the main module. Compile them without running the long
-      # benchmarks, just to keep the cross-comparison code from rotting.
+      # The benchmarks live in their own module so benchmark-only code stays
+      # decoupled from the main module. Compile them without running the long
+      # benchmarks, just to keep the benchmark suite from rotting.
       - name: Vet benchmarks module
         working-directory: ./benchmarks
         run: go vet ./...

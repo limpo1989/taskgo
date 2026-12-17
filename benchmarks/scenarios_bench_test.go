@@ -26,9 +26,8 @@ import (
 )
 
 // This file ports the scenario suite of the taskpool comparison benchmarks
-// (github.com/lesismal/fib/taskpool/benchmark) so the engines this module
-// already drives - taskgo with and without worker reuse, and lxzan - run the
-// same loads those pools are compared with:
+// (github.com/lesismal/fib/taskpool/benchmark) so taskgo with and without
+// worker reuse runs the same loads those pools are compared with:
 //
 //   - Handoff        one submitter, one task at a time, waiting for each: the
 //     round trip of a lightly loaded server.
@@ -66,6 +65,9 @@ var scenarios = []struct {
 	{"Bursts", scenarioBursts},
 	{"ProdSparseSlow", scenarioProdSparseSlow},
 	{"SlowFanout", scenarioSlowFanout},
+	{"FastBurst", scenarioFastBurst},
+	{"MixedIOJitter", scenarioMixedIOJitter},
+	{"LingeringBurst", scenarioLingeringBurst},
 }
 
 // BenchmarkScenarios runs every load against every engine, as
@@ -301,6 +303,195 @@ func scenarioSlowFanout(b *testing.B, p pool) {
 	sort.Slice(latencies, func(i, j int) bool { return latencies[i] < latencies[j] })
 	p99 := latencies[len(latencies)*99/100]
 	b.ReportMetric(float64(p99.Nanoseconds()), "fast-start-p99-ns")
+}
+
+// scenarioFastBurst pins pure fast-burst sizing with NO slow tasks: periodic
+// bursts of sub-millisecond tasks, the stress-env shape (no WordFilter). It
+// reports burst-demand — the Little's-law sustained demand burstSize*cost/period,
+// the workers needed to keep up — so peak-goroutines / burst-demand reads as the
+// overshoot factor. A sizer that sizes to the load keeps that ratio near 1; one
+// that sizes to the transient backlog pushes it far above. This guards against
+// regressing into backlog-driven over-expansion on pure fast bursts. The larger residual seen in the full stress service (~9x)
+// involves GC jitter and heterogeneous task costs beyond this simple queue;
+// ProdSparseSlow captures the slow-task mean-inflation side of it.
+func scenarioFastBurst(b *testing.B, p pool) {
+	const (
+		burstSize = 2000
+		period    = 25 * time.Millisecond
+		fastCost  = 100 * time.Microsecond
+	)
+	var done sync.WaitGroup
+	done.Add(b.N)
+	fast := func() { scenarioBusy(fastCost); done.Done() }
+	ticker := time.NewTicker(period)
+	defer ticker.Stop()
+	for submitted := 0; submitted < b.N; {
+		n := burstSize
+		if submitted+n > b.N {
+			n = b.N - submitted
+		}
+		for i := 0; i < n; i++ {
+			p.submit(fast)
+		}
+		submitted += n
+		if submitted < b.N {
+			<-ticker.C
+		}
+	}
+	done.Wait()
+	b.ReportMetric(float64(burstSize)*float64(fastCost)/float64(period), "burst-demand")
+}
+
+// scenarioMixedIOJitter models a production RPC+tick service where most tasks
+// are short CPU work (~50µs) and ~5% perform blocking I/O (normally 1ms, but
+// during periodic 60ms downstream jitter waves I/O stretches to 30ms, holding
+// ~150-300 workers concurrently). It reports fast-start-p99-ns alongside
+// peak-goroutines so sizer changes are judged on both overshoot and tail latency.
+func scenarioMixedIOJitter(b *testing.B, p pool) {
+	const (
+		sliceEvery   = 5 * time.Millisecond
+		perSlice     = 200 // 40k tasks/s
+		fastCost     = 50 * time.Microsecond
+		ioMod        = 20 // 5% I/O tasks
+		ioNormal     = time.Millisecond
+		ioJitter     = 30 * time.Millisecond
+		jitterPeriod = 250 * time.Millisecond
+		jitterWidth  = 60 * time.Millisecond
+		sampleCap    = 100000
+	)
+	latencies := make([]time.Duration, 0, min(b.N, sampleCap))
+	var latMu sync.Mutex
+	var done sync.WaitGroup
+	done.Add(b.N)
+
+	start := time.Now()
+	ticker := time.NewTicker(sliceEvery)
+	defer ticker.Stop()
+	for submitted := 0; submitted < b.N; {
+		n := perSlice
+		if submitted+n > b.N {
+			n = b.N - submitted
+		}
+		elapsed := time.Since(start)
+		inJitter := (elapsed % jitterPeriod) < jitterWidth
+		for i := 0; i < n; i++ {
+			idx := submitted + i
+			isIO := idx%ioMod == 0
+			ioDur := ioNormal
+			if inJitter {
+				ioDur = ioJitter
+			}
+			enqAt := time.Now()
+			sample := !isIO && idx < sampleCap
+			p.submit(func() {
+				if sample {
+					w := time.Since(enqAt)
+					latMu.Lock()
+					latencies = append(latencies, w)
+					latMu.Unlock()
+				}
+				if isIO {
+					time.Sleep(ioDur)
+				} else {
+					scenarioBusy(fastCost)
+				}
+				done.Done()
+			})
+		}
+		submitted += n
+		if submitted < b.N {
+			<-ticker.C
+		}
+	}
+	done.Wait()
+	if len(latencies) > 0 {
+		sort.Slice(latencies, func(i, j int) bool { return latencies[i] < latencies[j] })
+		p99 := latencies[len(latencies)*99/100]
+		b.ReportMetric(float64(p99.Nanoseconds()), "fast-start-p99-ns")
+	}
+}
+
+// scenarioLingeringBurst models the post-spike regime where an initial blocking
+// surge lifts target high (~300-600 workers), blocking then drops to a modest
+// level (~40 concurrent), and periodic fast bursts keep arriving while target
+// lingers. It exposes whether an underutilized high target self-inflates mean
+// and ratchets goroutines further instead of staying bounded or shrinking.
+func scenarioLingeringBurst(b *testing.B, p pool) {
+	const (
+		initSurge  = 300
+		surgeHold  = 40 * time.Millisecond
+		burstSize  = 3000
+		burstEvery = 30 * time.Millisecond
+		fastCost   = 100 * time.Microsecond
+		tailSlow   = 20
+		tailEvery  = 50 * time.Millisecond
+		tailHold   = 100 * time.Millisecond
+	)
+	var surgeDone sync.WaitGroup
+	surgeDone.Add(initSurge)
+	for i := 0; i < initSurge; i++ {
+		p.submit(func() {
+			time.Sleep(surgeHold)
+			surgeDone.Done()
+		})
+	}
+	// Let the initial surge lift the pool's target before the fast bursts start.
+	time.Sleep(surgeHold / 2)
+
+	releaseTail := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseTail) }) }
+	defer release()
+	var tailDone sync.WaitGroup
+	tailStop := make(chan struct{})
+	tailTickerDone := make(chan struct{})
+	go func() {
+		defer close(tailTickerDone)
+		tk := time.NewTicker(tailEvery)
+		defer tk.Stop()
+		for {
+			select {
+			case <-tailStop:
+				return
+			case <-tk.C:
+				for i := 0; i < tailSlow; i++ {
+					tailDone.Add(1)
+					p.submit(func() {
+						defer tailDone.Done()
+						select {
+						case <-releaseTail:
+						case <-time.After(tailHold):
+						}
+					})
+				}
+			}
+		}
+	}()
+
+	var fastDone sync.WaitGroup
+	fastDone.Add(b.N)
+	fast := func() { scenarioBusy(fastCost); fastDone.Done() }
+	ticker := time.NewTicker(burstEvery)
+	defer ticker.Stop()
+	for submitted := 0; submitted < b.N; {
+		n := burstSize
+		if submitted+n > b.N {
+			n = b.N - submitted
+		}
+		for i := 0; i < n; i++ {
+			p.submit(fast)
+		}
+		submitted += n
+		if submitted < b.N {
+			<-ticker.C
+		}
+	}
+	fastDone.Wait()
+	surgeDone.Wait()
+	close(tailStop)
+	<-tailTickerDone
+	release()
+	tailDone.Wait()
 }
 
 // scenarioBusy burns wall time for d without yielding the P: the busy-wait shape

@@ -104,7 +104,7 @@ type idleSweepResult struct {
 
 // runIdleSweep drives the heavy long-tail load through a queue configured with
 // the given maxIdle and returns the cost/benefit metrics. maxIdle<=0 disables
-// parking entirely (the lxzan-equivalent: workers exit when the queue drains).
+// parking entirely (workers exit as soon as the queue drains).
 func runIdleSweep(t *testing.T, maxIdle time.Duration) idleSweepResult {
 	t.Helper()
 	const (

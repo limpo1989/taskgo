@@ -14,12 +14,10 @@
  * limitations under the License.
  */
 
-// Package benchmarks holds the cross-library comparison benchmarks for taskgo.
+// Package benchmarks holds the standalone benchmark suite for taskgo.
 //
-// These benchmarks pull in github.com/lxzan/concurrency for a side-by-side
-// comparison. They live in their own module so that dependency never leaks into
-// the main taskgo module: importing taskgo brings in nothing but the standard
-// library.
+// Benchmarks live in their own module so benchmark-only helpers and scenarios
+// stay decoupled from the main taskgo module.
 //
 // Run from this directory:
 //
@@ -38,7 +36,6 @@ import (
 	"time"
 
 	"github.com/limpo1989/taskgo"
-	lxzan "github.com/lxzan/concurrency/queues"
 )
 
 // ----------------------------------------------------------------------------
@@ -93,9 +90,9 @@ func shallowTask() { fib(10) }
 // ----------------------------------------------------------------------------
 // Engine abstraction
 //
-// All benchmarks drive a uniform pool interface so taskgo and lxzan/concurrency
-// run the exact same workloads. taskgo appears twice, with parking off (NoReuse)
-// and on (Reuse), to isolate the effect of worker reuse.
+// All benchmarks drive a uniform pool interface so taskgo runs the exact same
+// workloads with parking off (NoReuse) and on (Reuse), isolating the effect of
+// worker reuse.
 // ----------------------------------------------------------------------------
 
 type pool interface {
@@ -109,13 +106,7 @@ type taskgoPool struct{ q *taskgo.Queue }
 func (p *taskgoPool) submit(job func()) { p.q.Push(job) }
 func (p *taskgoPool) stop()             { _ = p.q.Stop(context.Background()) }
 
-// lxzanPool adapts github.com/lxzan/concurrency to the pool interface.
-type lxzanPool struct{ q lxzan.Queue }
-
-func (p *lxzanPool) submit(job func()) { p.q.Push(job) }
-func (p *lxzanPool) stop()             { _ = p.q.Stop(context.Background()) }
-
-// engine names a pool implementation and a factory that builds it at a given
+// engine names a pool configuration and a factory that builds it at a given
 // concurrency level.
 type engine struct {
 	name string
@@ -129,9 +120,6 @@ func engines() []engine {
 		}},
 		{"taskgo-Reuse", func(c int) pool {
 			return &taskgoPool{taskgo.New(taskgo.WithConcurrency(c), taskgo.WithMaxIdle(time.Second))}
-		}},
-		{"lxzan", func(c int) pool {
-			return &lxzanPool{lxzan.New(lxzan.WithConcurrency(uint32(c)))}
 		}},
 	}
 }
